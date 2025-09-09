@@ -1,0 +1,312 @@
+# predictive_maintenance_project.py
+# Single-file project: data generation/load -> EDA -> preprocessing -> models -> evaluation -> conclusions
+# Author: [Taresh Praful Bobade]
+# Date: 25-08-2025
+
+# ---------- 0. Imports ----------
+import os
+import random
+import numpy as np
+import pandas as pd
+from datetime import timedelta
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.model_selection import train_test_split, GridSearchCV, TimeSeriesSplit
+from sklearn.preprocessing import StandardScaler
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (confusion_matrix, classification_report,
+                             precision_recall_curve, roc_auc_score, roc_curve, f1_score)
+from sklearn.pipeline import Pipeline
+from imblearn.over_sampling import SMOTE
+import xgboost as xgb
+import tensorflow as tf
+from tensorflow.keras import layers, models
+from tqdm import tqdm
+
+sns.set(style="whitegrid")
+RANDOM_STATE = 42
+np.random.seed(RANDOM_STATE)
+random.seed(RANDOM_STATE)
+
+# ---------- 1. Load or generate dataset ----------
+def generate_synthetic_maintenance_data(n_units=100, days=180, freq_minutes=60):
+    """
+    Generates synthetic time-series sensor data for multiple machines.
+    Each unit has slightly different behavior; failures happen probabilistically
+    when certain sensors drift toward thresholds.
+    """
+    rng = pd.date_range("2023-01-01", periods=int(days*24*60/freq_minutes), freq=f"{freq_minutes}min")
+    records = []
+    for unit in range(1, n_units+1):
+        # Unit-specific baseline and drift
+        baseline_temp = 50 + np.random.randn()*2 + (unit % 10) * 0.5
+        baseline_vibration = 0.5 + np.random.rand()*0.2
+        baseline_pressure = 5 + np.random.randn()*0.5
+
+        # random maintenance schedule: resets drift
+        last_maint_idx = 0
+        for t_idx, ts in enumerate(rng):
+            # simulate slow drift and occasional spikes
+            time_frac = t_idx / len(rng)
+            temp = baseline_temp + 0.01*t_idx + np.random.randn()*0.5
+            vibration = baseline_vibration + 0.0005*t_idx + np.random.randn()*0.02
+            pressure = baseline_pressure + 0.001*t_idx + np.random.randn()*0.1
+
+            # random transient spikes
+            if np.random.rand() < 0.0008:
+                vibration += np.random.rand()*1.5
+            if np.random.rand() < 0.0006:
+                temp += np.random.rand()*5
+
+            # failure logic (probabilistic): if drifted too much, high failure prob
+            failure_prob = 0.0
+            # long-term drift increases failure chance
+            failure_prob += max(0, (temp - (baseline_temp + 5)) * 0.005)
+            failure_prob += max(0, (vibration - (baseline_vibration + 0.5)) * 0.2)
+            failure_prob += max(0, (pressure - (baseline_pressure + 3)) * 0.02)
+
+            # occasional maintenance resets drift (simulate scheduled maintenance)
+            if t_idx - last_maint_idx > 24*7 and np.random.rand() < 0.01:
+                last_maint_idx = t_idx
+
+            # if failed, record failure and then simulate replacement by resetting baseline
+            failed = 0
+            if np.random.rand() < failure_prob:
+                failed = 1
+                # after failure, maintenance occurs; reset baseline
+                baseline_temp = 45 + np.random.randn()*1.5
+                baseline_vibration = 0.4 + np.random.rand()*0.15
+                baseline_pressure = 5 + np.random.randn()*0.4
+                last_maint_idx = t_idx
+
+            records.append({
+                "unit": f"unit_{unit:03d}",
+                "timestamp": ts,
+                "temp": round(temp, 3),
+                "vibration": round(vibration, 4),
+                "pressure": round(pressure, 3),
+                "operating_load": round(50 + 10*np.sin(2*np.pi*(t_idx%24)/24) + np.random.randn()*2, 2),
+                "failure": failed
+            })
+    df = pd.DataFrame(records)
+    return df
+
+# Choose: set use_real_data = True and provide CSV path to use real data; otherwise synthetic will be generated.
+use_real_data = True
+real_data_path = " your csv dataset path "  # change if you have a CSV with required columns
+
+if use_real_data and os.path.exists(real_data_path):
+    df = pd.read_csv(real_data_path, parse_dates=["timestamp"])
+    print("Loaded real dataset:", real_data_path)
+else:
+    print("Generating synthetic dataset (demo mode)...")
+    df = generate_synthetic_maintenance_data(n_units=50, days=120, freq_minutes=60)  # adjust for speed
+    # Save to CSV for inspection
+    df.to_csv("synthetic_maintenance_data.csv", index=False)
+    print("Saved synthetic dataset to synthetic_maintenance_data.csv")
+
+# Quick peek
+print(df.head())
+print("Dataset shape:", df.shape)
+print("Failures total:", df['failure'].sum())
+
+# ---------- 2. Basic EDA ----------
+def basic_eda(df):
+    print("\n--- Basic EDA ---")
+    display = lambda x: print(x.head())
+    print("Units:", df['unit'].nunique())
+    # Failure rate by unit
+    fr = df.groupby("unit")['failure'].mean().sort_values(ascending=False).head()
+    print("Top units by failure rate (sample):")
+    print(fr.head())
+    # time series chart for a sample unit
+    sample_unit = df['unit'].unique()[0]
+    dsu = df[df['unit'] == sample_unit].set_index('timestamp')
+    # plot sample
+    plt.figure(figsize=(12, 4))
+    plt.plot(dsu['temp'], label='temp')
+    plt.plot(dsu['vibration']*10, label='vibration*10')
+    plt.title(f"Sensor traces for {sample_unit} (scaled vibration)")
+    plt.legend(); plt.tight_layout()
+    plt.show()
+
+basic_eda(df)
+
+# ---------- 3. Preprocessing & Feature Engineering ----------
+# We'll create time-window (lag) features and aggregate rolling stats per unit.
+def create_features(df, lags=[1,3,6,12,24]):
+    df = df.sort_values(['unit','timestamp']).copy()
+    for col in ['temp','vibration','pressure','operating_load']:
+        # rolling mean and std per unit
+        df[f'{col}_rmean_3'] = df.groupby('unit')[col].transform(lambda x: x.rolling(window=3, min_periods=1).mean())
+        df[f'{col}_rstd_3'] = df.groupby('unit')[col].transform(lambda x: x.rolling(window=3, min_periods=1).std().fillna(0))
+        # lags (shift)
+        for lag in lags:
+            df[f'{col}_lag_{lag}'] = df.groupby('unit')[col].shift(lag).fillna(method='bfill')
+    # time-since-last-maintenance proxy: count since last failure
+    df['since_last_failure'] = df.groupby('unit')['failure'].cumsum()
+    # convert timestamp to cyclical features (hour of day)
+    df['hour'] = df['timestamp'].dt.hour
+    df['hour_sin'] = np.sin(2*np.pi*df['hour']/24)
+    df['hour_cos'] = np.cos(2*np.pi*df['hour']/24)
+    return df
+
+df_feat = create_features(df)
+df_feat = df_feat.dropna().reset_index(drop=True)
+print("Feature dataframe shape:", df_feat.shape)
+print(df_feat.columns.tolist()[:20])
+
+# Choose features and label
+feature_cols = [c for c in df_feat.columns if c not in ['unit','timestamp','failure','hour']]
+X = df_feat[feature_cols]
+y = df_feat['failure']
+
+# Quick class balance
+print("Positive class fraction:", y.mean())
+
+# ---------- 4. Train/Test Split ----------
+# Use time-aware split per unit: simplest is per-record random split stratified by unit+time could be more strict
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.20, random_state=RANDOM_STATE, stratify=df_feat['unit'])
+print("Train/test shapes:", X_train.shape, X_test.shape)
+
+# Scale numeric features
+scaler = StandardScaler()
+X_train_scaled = scaler.fit_transform(X_train)
+X_test_scaled = scaler.transform(X_test)
+
+# Handle class imbalance with SMOTE on training set
+sm = SMOTE(random_state=RANDOM_STATE)
+X_train_res, y_train_res = sm.fit_resample(X_train_scaled, y_train)
+print("After SMOTE, positive fraction:", np.mean(y_train_res))
+
+# ---------- 5. Model 1: Random Forest ----------
+rf = RandomForestClassifier(n_estimators=200, random_state=RANDOM_STATE, n_jobs=-1)
+rf.fit(X_train_res, y_train_res)
+y_pred_rf = rf.predict(X_test_scaled)
+y_proba_rf = rf.predict_proba(X_test_scaled)[:,1]
+print("\nRandom Forest Classification Report:")
+print(classification_report(y_test, y_pred_rf, digits=4))
+print("ROC AUC RF:", roc_auc_score(y_test, y_proba_rf))
+
+# Feature importance (top 10)
+importances = pd.Series(rf.feature_importances_, index=feature_cols).sort_values(ascending=False)[:10]
+print("Top features:\n", importances)
+
+# ---------- 6. Model 2: XGBoost ----------
+xgb_clf = xgb.XGBClassifier(n_estimators=200, random_state=RANDOM_STATE, use_label_encoder=False, eval_metric='logloss')
+xgb_clf.fit(X_train_res, y_train_res)
+y_pred_xgb = xgb_clf.predict(X_test_scaled)
+y_proba_xgb = xgb_clf.predict_proba(X_test_scaled)[:,1]
+print("\nXGBoost Classification Report:")
+print(classification_report(y_test, y_pred_xgb, digits=4))
+print("ROC AUC XGB:", roc_auc_score(y_test, y_proba_xgb))
+
+# ---------- 7. Model 3: Simple LSTM (sequence model using TensorFlow/Keras) ----------
+# For LSTM, we need sequences per unit. We'll create sequences of fixed length (e.g., 24 hours = 24 timesteps)
+SEQ_LEN = 24  # depends on freq; if hourly data, 24 means 1 day
+# Build sequences for a subset of units to keep runtime manageable.
+def build_sequences(dff, seq_len=24, features=None, max_units=20):
+    sequences = []
+    seq_labels = []
+    units = df_feat['unit'].unique()[:max_units]
+    for u in units:
+        d = dff[dff['unit'] == u].sort_values('timestamp')
+        farr = d[features].values
+        labs = d['failure'].values
+        if len(farr) < seq_len+1:
+            continue
+        for i in range(len(farr)-seq_len):
+            seq = farr[i:i+seq_len]
+            # label: does failure occur in next k steps? we use next-step failure as label
+            label = labs[i+seq_len]  # whether failure occurs immediately after sequence
+            sequences.append(seq)
+            seq_labels.append(label)
+    Xs = np.array(sequences)
+    ys = np.array(seq_labels)
+    return Xs, ys
+
+# Use smaller feature set for LSTM
+lstm_features = ['temp','vibration','pressure','operating_load']
+# Add rolling features optionally
+for f in lstm_features:
+    if f not in feature_cols:
+        raise ValueError(f"Feature {f} missing")
+X_seq, y_seq = build_sequences(df_feat, seq_len=SEQ_LEN, features=lstm_features, max_units=30)
+print("Sequences shape:", X_seq.shape, "Labels:", y_seq.shape, "Positive frac:", y_seq.mean())
+
+# train-test split
+if X_seq.shape[0] > 50:
+    idx = np.arange(len(X_seq))
+    train_idx, test_idx = train_test_split(idx, test_size=0.2, random_state=RANDOM_STATE, stratify=y_seq)
+    Xs_train, Xs_test = X_seq[train_idx], X_seq[test_idx]
+    ys_train, ys_test = y_seq[train_idx], y_seq[test_idx]
+    # scale features per feature dimension
+    nsamples, seq_len, nfeat = Xs_train.shape
+    Xs_train_flat = Xs_train.reshape(-1, nfeat)
+    Xs_test_flat = Xs_test.reshape(-1, nfeat)
+    scaler2 = StandardScaler().fit(Xs_train_flat)
+    Xs_train = scaler2.transform(Xs_train_flat).reshape(-1, seq_len, nfeat)
+    Xs_test = scaler2.transform(Xs_test_flat).reshape(-1, seq_len, nfeat)
+
+    # build LSTM
+    model = models.Sequential([
+        layers.Input(shape=(SEQ_LEN, nfeat)),
+        layers.LSTM(64, return_sequences=False),
+        layers.Dropout(0.3),
+        layers.Dense(32, activation='relu'),
+        layers.Dropout(0.2),
+        layers.Dense(1, activation='sigmoid')
+    ])
+    model.compile(optimizer='adam', loss='binary_crossentropy', metrics=['AUC'])
+    history = model.fit(Xs_train, ys_train, validation_split=0.2, epochs=10, batch_size=32, verbose=1)
+    ys_proba_lstm = model.predict(Xs_test).ravel()
+    ys_pred_lstm = (ys_proba_lstm >= 0.5).astype(int)
+    print("\nLSTM Classification Report:")
+    print(classification_report(ys_test, ys_pred_lstm, digits=4))
+    print("ROC AUC LSTM:", roc_auc_score(ys_test, ys_proba_lstm))
+else:
+    print("Not enough sequences for LSTM run; skipping LSTM.")
+
+# ---------- 8. Evaluation & plots ----------
+def plot_roc(y_true, y_proba, label):
+    fpr, tpr, _ = roc_curve(y_true, y_proba)
+    plt.plot(fpr, tpr, label=f"{label} (AUC={roc_auc_score(y_true, y_proba):.3f})")
+
+plt.figure(figsize=(6,6))
+plot_roc(y_test, y_proba_rf, 'RandomForest')
+plot_roc(y_test, y_proba_xgb, 'XGBoost')
+if 'ys_proba_lstm' in locals():
+    # Note: LSTM used different test set size - not directly comparable; skip or compute separately.
+    pass
+plt.plot([0,1],[0,1],'k--')
+plt.xlabel("False Positive Rate"); plt.ylabel("True Positive Rate"); plt.legend(); plt.title("ROC Curves")
+plt.show()
+
+# Confusion matrix RF
+cm = confusion_matrix(y_test, y_pred_rf)
+sns.heatmap(cm, annot=True, fmt='d', cmap='Blues')
+plt.title("RF Confusion Matrix (test)"); plt.xlabel("Pred"); plt.ylabel("True"); plt.show()
+
+# Precision-Recall curve for XGBoost
+precision, recall, _ = precision_recall_curve(y_test, y_proba_xgb)
+plt.figure(figsize=(6,4)); plt.plot(recall, precision); plt.xlabel("Recall"); plt.ylabel("Precision"); plt.title("Precision-Recall (XGBoost)"); plt.show()
+
+# ---------- 9. Save models & artifacts ----------
+import joblib
+joblib.dump(rf, "rf_model.joblib")
+joblib.dump(xgb_clf, "xgb_model.joblib")
+joblib.dump(scaler, "scaler.joblib")
+print("Saved models and scaler.")
+
+# ---------- 10. Quick inference example ----------
+def inference_example(df_row, model, scaler_obj, feat_cols):
+    x = df_row[feat_cols].values.reshape(1, -1)
+    x_s = scaler_obj.transform(x)
+    p = model.predict_proba(x_s)[0,1]
+    return p
+
+example_row = X_test.iloc[0:1]
+print("Example row prediction (RF):", inference_example(example_row, rf, scaler, feature_cols))
+
+# ---------- 11. Final notes ----------
+print("\nProject finished. Artifacts: synthetic_maintenance_data.csv, rf_model.joblib, xgb_model.joblib, scaler.joblib")
